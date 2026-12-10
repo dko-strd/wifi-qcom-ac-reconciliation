@@ -1,0 +1,185 @@
+:local sshUser "@@SSH_USER@@"
+:local targetCaps [:toarray "@@CAP_IDENTITIES@@"]
+:local applyChanges @@APPLY@@
+:local total 0
+:local okCount 0
+:local changedCount 0
+:local dryRunCount 0
+:local skippedCount 0
+:local errorCount 0
+
+:if ([/system script job print count-only as-value where script=[:jobname]] > 1) do={
+    :error "wifi reconciliation is already running"
+}
+
+:foreach rc in=[/interface wifi capsman remote-cap print as-value detail] do={
+    :local identity [:tostr ($rc->"identity")]
+    :if ([:typeof [:find $targetCaps $identity]] = "nil") do={:continue}
+    :set total ($total + 1)
+    :local base [:tostr ($rc->"base-mac")]
+    :local state [:tostr ($rc->"state")]
+    :local singleBandCaps [:toarray "@@SINGLE_BAND_CAPS@@"]
+    :local isSingleBand ([:typeof [:find $singleBandCaps $identity]] != "nil")
+    :local label ("CAP " . $identity . " " . $base)
+
+    :if ($state != "Ok") do={
+        :log warning ("wifi-reconcile SKIPPED " . $label . ": remote-cap state=" . $state)
+        :set skippedCount ($skippedCount + 1)
+    } else={
+        :local lease [/ip dhcp-server lease find where server="@@DHCP_SERVER@@" and mac-address=$base and status=bound]
+        :if ([:len $lease] != 1) do={
+            :log warning ("wifi-reconcile SKIPPED " . $label . ": expected one DHCP lease, found " . [:len $lease])
+            :set skippedCount ($skippedCount + 1)
+        } else={
+            :local ip [/ip dhcp-server lease get $lease active-address]
+            :if ([:len [:tostr $ip]] = 0) do={
+                :set ip [/ip dhcp-server lease get $lease address]
+            }
+            :set label ("CAP " . $identity . " " . $ip . " " . $base)
+            :local expectedIdentity [:convert from=raw to=base64 $identity]
+            :local identityGuard (":if ([/system identity get name] != [:convert from=base64 to=raw \"" . $expectedIdentity . "\"]) do={:error \"Unexpected CAP identity\"}; ")
+
+            :onerror errorMessage in={
+                :local pkgResult [/system ssh-exec address=$ip user=$sshUser command=(":do { " . $identityGuard . "/system package print count-only where name=wifi-qcom-ac }") as-value]
+                :if (($pkgResult->"exit-code") != 0) do={
+                    :error ("package query exit-code=" . ($pkgResult->"exit-code"))
+                }
+                :local pkgOutput [:tostr ($pkgResult->"output")]
+                :local pkgEol [:find $pkgOutput "\r"]
+                :if ([:typeof $pkgEol] = "nil") do={
+                    :set pkgEol [:find $pkgOutput "\n"]
+                }
+                :if ([:typeof $pkgEol] != "nil") do={
+                    :set pkgOutput [:pick $pkgOutput 0 $pkgEol]
+                }
+                :local pkgCount [:tonum $pkgOutput]
+                :if (([:typeof $pkgCount] = "nil") || ($pkgCount != 1)) do={
+                    :log info ("wifi-reconcile SKIPPED " . $label . ": no active wifi-qcom-ac package")
+                    :set skippedCount ($skippedCount + 1)
+                } else={
+                    :local desiredMac [:toarray ""]
+                    :set ($desiredMac->"wifi3") ""
+                    :set ($desiredMac->"wifi4") ""
+                    :set ($desiredMac->"wifi5") ""
+                    :set ($desiredMac->"wifi6") ""
+                    :set ($desiredMac->"wifi7") ""
+                    :set ($desiredMac->"wifi8") ""
+                    # Both radios reuse the secondary profiles. The master profile selects the band,
+                    # and the secondary BSSID identifies the interface to rename on the CAP.
+                    :local targetByConfig {
+                        "@@CFG_2GHZ@@"={
+                            "@@CFG_GUEST@@"="wifi5";
+                            "@@CFG_HOTSPOT@@"="wifi6";
+                            "@@CFG_OWE@@"="wifi8"
+                        };
+                        "@@CFG_5GHZ@@"={
+                            "@@CFG_GUEST@@"="wifi3";
+                            "@@CFG_HOTSPOT@@"="wifi4";
+                            "@@CFG_OWE@@"="wifi7"
+                        }
+                    }
+                    :local mappingOk true
+                    :local masterCount 0
+
+                    :foreach mi in=[/interface wifi print as-value detail] do={
+                        :if (($mi->"master") = true) do={
+                            :local capName [:tostr ($mi->"cap")]
+                            :if (([:typeof [:find $capName $base]] != "nil") && (($isSingleBand != true) || (($mi->"configuration") = "@@CFG_2GHZ@@"))) do={
+                                :set masterCount ($masterCount + 1)
+                                :local masterName [:tostr ($mi->"name")]
+                                :local masterCfg [:tostr ($mi->"configuration")]
+                                :local slaveCount 0
+
+                                :foreach si in=[/interface wifi print as-value detail where master-interface=$masterName] do={
+                                    :set slaveCount ($slaveCount + 1)
+                                    :if (($si->"bound") != true) do={
+                                        :set mappingOk false
+                                    }
+                                    :local cfg [:tostr ($si->"configuration")]
+                                    :local mac [:tostr ($si->"mac-address")]
+                                    :local targets ($targetByConfig->$masterCfg)
+                                    :if ([:typeof $targets] != "nil") do={
+                                        :local targetName ($targets->$cfg)
+                                        :if ([:typeof $targetName] != "nil") do={
+                                            :if ([:len ($desiredMac->$targetName)] > 0) do={
+                                                :set mappingOk false
+                                            } else={
+                                                :set ($desiredMac->$targetName) $mac
+                                            }
+                                        }
+                                    }
+                                }
+                                :if ($slaveCount != 3) do={
+                                    :set mappingOk false
+                                }
+                            }
+                        }
+                    }
+
+                     :local singleTwo false
+                    :if (($isSingleBand = true) && ($masterCount = 1) && ([:len ($desiredMac->"wifi5")] > 0) && ([:len ($desiredMac->"wifi6")] > 0) && ([:len ($desiredMac->"wifi8")] > 0) && ([:len ($desiredMac->"wifi3")] = 0) && ([:len ($desiredMac->"wifi4")] = 0) && ([:len ($desiredMac->"wifi7")] = 0)) do={:set singleTwo true}
+                    :foreach targetName,mac in=$desiredMac do={
+                        :if (([:len $mac] = 0) && ($singleTwo != true)) do={
+                            :set mappingOk false
+                        }
+                    }
+                    :if (($masterCount != 2) && ($singleTwo != true)) do={
+                        :set mappingOk false
+                    }
+
+                    :if ($mappingOk != true) do={
+                        :log warning ("wifi-reconcile SKIPPED " . $label . ": CAPsMAN mapping incomplete or not bound")
+                        :set skippedCount ($skippedCount + 1)
+                    } else={
+                        :local remoteCommand (":global wqrMacs {" . \
+                            "\"wifi3\"=\"" . ($desiredMac->"wifi3") . "\";" . \
+                            "\"wifi4\"=\"" . ($desiredMac->"wifi4") . "\";" . \
+                            "\"wifi5\"=\"" . ($desiredMac->"wifi5") . "\";" . \
+                            "\"wifi6\"=\"" . ($desiredMac->"wifi6") . "\";" . \
+                            "\"wifi7\"=\"" . ($desiredMac->"wifi7") . "\";" . \
+                            "\"wifi8\"=\"" . ($desiredMac->"wifi8") . "\"};" . \
+                            " :global wqrApplyChanges " . $applyChanges . ";" . \
+                            " /system script run wifi-qcom-ac-worker")
+                        :local result [/system ssh-exec address=$ip user=$sshUser command=(":do { " . $identityGuard . $remoteCommand . " }") as-value]
+                        :local exitCode ($result->"exit-code")
+                        :local output [:tostr ($result->"output")]
+                        :local outputEol [:find $output "\r"]
+                        :if ([:typeof $outputEol] = "nil") do={
+                            :set outputEol [:find $output "\n"]
+                        }
+                        :if ([:typeof $outputEol] != "nil") do={
+                            :set output [:pick $output 0 $outputEol]
+                        }
+                        :if ($exitCode != 0) do={
+                            :error ("worker exit-code=" . $exitCode . " output=" . $output)
+                        }
+                        :if ($output = "STATUS=DRY-RUN") do={
+                            :log info ("wifi-reconcile DRY-RUN " . $label)
+                            :set dryRunCount ($dryRunCount + 1)
+                        } else={
+                            :if ($output = "STATUS=CHANGED") do={
+                                :log warning ("wifi-reconcile CHANGED " . $label)
+                                :set changedCount ($changedCount + 1)
+                            } else={
+                                :if ($output = "STATUS=OK") do={
+                                    :log info ("wifi-reconcile OK " . $label)
+                                    :set okCount ($okCount + 1)
+                                } else={
+                                    :log error ("wifi-reconcile ERROR " . $label . ": " . $output)
+                                    :set errorCount ($errorCount + 1)
+                                }
+                            }
+                        }
+                    }
+                }
+            } do={
+                :log error ("wifi-reconcile ERROR " . $label . ": " . $errorMessage)
+                :set errorCount ($errorCount + 1)
+            }
+        }
+    }
+}
+
+:local summary ("wifi-reconcile SUMMARY total=" . $total . " ok=" . $okCount . " changed=" . $changedCount . " dry-run=" . $dryRunCount . " skipped=" . $skippedCount . " errors=" . $errorCount)
+:log info $summary
+:put $summary

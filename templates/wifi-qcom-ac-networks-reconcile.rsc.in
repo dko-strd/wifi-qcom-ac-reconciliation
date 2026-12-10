@@ -1,0 +1,170 @@
+:local sshUser "@@SSH_USER@@"
+:local targetCaps [:toarray "@@CAP_IDENTITIES@@"]
+:local configVlans @@CONFIG_VLANS@@
+:local applyMode @@APPLY@@
+:local workerName "wifi-qcom-ac-networks-worker"
+:local workerHash "@@WORKER_SHA512@@"
+:local total 0
+:local okCount 0
+:local changedCount 0
+:local dryRunCount 0
+:local skippedCount 0
+:local errorCount 0
+
+:if ([/system script job print count-only as-value where script=[:jobname]] > 1) do={
+    :error "WiFi network reconciliation is already running"
+}
+
+# Verify that the controller and CAP use the worker from this render.
+:local worker [/system script find where name=$workerName]
+:if ([:len $worker] != 1) do={:error ("Expected one controller script named " . $workerName)}
+:local workerSource [/system script get $worker source]
+:if ([:convert from=raw to=hex transform=sha512 $workerSource] != $workerHash) do={
+    :error "Controller worker does not match this render. Import install.rsc again."
+}
+:local workerCheck (":local worker [/system script find where name=\"" . $workerName . "\"]; " . \
+    ":if ([:len \$worker] != 1) do={:error \"Deploy this render's worker first\"}; " . \
+    ":local source [/system script get \$worker source]; " . \
+    ":if ([:convert from=raw to=hex transform=sha512 \$source] != \"" . $workerHash . "\") do={:error \"CAP worker differs from this render\"}; ")
+
+:local caps [/interface wifi capsman remote-cap print as-value detail]
+:local wifiRows [/interface wifi print as-value detail]
+:local identityCounts [:toarray ""]
+:foreach cap in=$caps do={
+    :local identity [:tostr ($cap->"identity")]
+    :if ([:typeof [:find $targetCaps $identity]] = "nil") do={:continue}
+    :local count ($identityCounts->$identity)
+    :if ([:typeof $count] != "num") do={:set count 0}
+    :set ($identityCounts->$identity) ($count + 1)
+}
+
+:foreach cap in=$caps do={
+    :local identity [:tostr ($cap->"identity")]
+    :if ([:typeof [:find $targetCaps $identity]] = "nil") do={:continue}
+    :set total ($total + 1)
+    :local base [:tostr ($cap->"base-mac")]
+    :local label ("CAP " . $identity . " " . $base)
+    :local state [:tostr ($cap->"state")]
+    :if (($identityCounts->$identity) > 1) do={
+        :log warning ("wifi-networks-reconcile SKIPPED " . $label . ": duplicate identity")
+        :set skippedCount ($skippedCount + 1)
+        :continue
+    }
+    :if ($state != "Ok") do={
+        :log warning ("wifi-networks-reconcile SKIPPED " . $label . ": remote-cap state=" . $state)
+        :set skippedCount ($skippedCount + 1)
+        :continue
+    }
+
+    :local lease [/ip dhcp-server lease find where server="@@DHCP_SERVER@@" and mac-address=$base and status=bound]
+    :if ([:len $lease] != 1) do={
+        :log warning ("wifi-networks-reconcile SKIPPED " . $label . ": expected one DHCP lease, found " . [:len $lease])
+        :set skippedCount ($skippedCount + 1)
+        :continue
+    }
+    :local ip [/ip dhcp-server lease get $lease active-address]
+    :if ([:len [:tostr $ip]] = 0) do={:set ip [/ip dhcp-server lease get $lease address]}
+    :set label ("CAP " . $identity . " " . $ip . " " . $base)
+
+    # Secondary interfaces inherit their CAP association from their master.
+    :local masterNames [:toarray ""]
+    :local address [:tostr ($cap->"address")]
+    :local addressScope [:find $address "%"]
+    :if ([:typeof $addressScope] != "nil") do={:set address [:pick $address 0 $addressScope]}
+    :foreach row in=$wifiRows do={
+        :if (($row->"master") != true) do={:continue}
+        :local owner [:tostr ($row->"cap")]
+        :local scope [:find $owner "%"]
+        :if ([:typeof $scope] != "nil") do={:set owner [:pick $owner 0 $scope]}
+        :if (($owner = ($identity . "@" . $base)) || (([:len $address] > 0) && ($owner = ($identity . "@" . $address)))) do={
+            :local interfaceName [:tostr ($row->"name")]
+            :set ($masterNames->$interfaceName) true
+        }
+    }
+
+    :local configured [:toarray ""]
+    :local bindings [:toarray ""]
+    :local problem ""
+    :foreach row in=$wifiRows do={
+        :if ([:len $problem] > 0) do={:continue}
+        :local interfaceName [:tostr ($row->"name")]
+        :local master [:tostr ($row->"master-interface")]
+        :if ((($masterNames->$interfaceName) != true) && (($masterNames->$master) != true)) do={:continue}
+        :local configuration [:tostr ($row->"configuration")]
+        :local vlan ($configVlans->$configuration)
+        :if ([:typeof $vlan] != "num") do={:continue}
+
+        :local mac [:convert from=raw to=raw transform=uc [:tostr ($row->"mac-address")]]
+        :if (($row->"bound") != true) do={:set problem ("interface " . $interfaceName . " is unbound"); :continue}
+        :if ((!($mac ~ "^[0-9A-F][02468ACE](:[0-9A-F]{2}){5}\$")) || ($mac = "00:00:00:00:00:00")) do={
+            :set problem ("invalid BSSID on " . $interfaceName)
+            :continue
+        }
+        :if ([:typeof ($bindings->$mac)] = "num") do={:set problem ("duplicate BSSID " . $mac); :continue}
+        :set ($bindings->$mac) $vlan
+        :set ($configured->$configuration) true
+    }
+    :foreach configuration,vlan in=$configVlans do={
+        :if (([:len $problem] = 0) && (($configured->$configuration) != true)) do={
+            :set problem ("configuration " . $configuration . " is missing")
+        }
+    }
+    :if ([:len $problem] > 0) do={
+        :log warning ("wifi-networks-reconcile SKIPPED " . $label . ": " . $problem)
+        :set skippedCount ($skippedCount + 1)
+        :continue
+    }
+
+    # A lease identifies the management address. Check the identity on the SSH endpoint as well.
+    :local expectedIdentity [:convert from=raw to=base64 $identity]
+    :local identityGuard (":if ([/system identity get name] != [:convert from=base64 to=raw \"" . $expectedIdentity . "\"]) do={:error \"Unexpected CAP identity\"}; ")
+    :onerror errorMessage in={
+        :local pkgResult [/system ssh-exec address=$ip user=$sshUser command=(":do { " . $identityGuard . "/system package print count-only where name=wifi-qcom-ac }") as-value]
+        :if (($pkgResult->"exit-code") != 0) do={:error ("package query exit-code=" . ($pkgResult->"exit-code"))}
+        :local pkgOutput [:tostr ($pkgResult->"output")]
+        :local pkgEol [:find $pkgOutput "\r"]
+        :if ([:typeof $pkgEol] = "nil") do={:set pkgEol [:find $pkgOutput "\n"]}
+        :if ([:typeof $pkgEol] != "nil") do={:set pkgOutput [:pick $pkgOutput 0 $pkgEol]}
+        :if ([:tonum $pkgOutput] != 1) do={
+            :log info ("wifi-networks-reconcile SKIPPED " . $label . ": no active wifi-qcom-ac package")
+            :set skippedCount ($skippedCount + 1)
+            :continue
+        }
+
+        # Send typed bindings as data and pass mode per call to avoid stale global state on the CAP.
+        :local payload [:convert from=raw to=base64 [:serialize to=json options=json.no-string-conversion value=$bindings]]
+        :local remoteCommand ($identityGuard . $workerCheck . \
+            ":local input [:deserialize from=json options=json.no-string-conversion value=[:convert from=base64 to=raw \"" . $payload . "\"]]; " . \
+            ":local mode " . $applyMode . "; :local run [:parse \$source]; \$run bindings=\$input applyMode=\$mode")
+        :local result [/system ssh-exec address=$ip user=$sshUser command=(":do { " . $remoteCommand . " }") as-value]
+        :local exitCode ($result->"exit-code")
+        :local output [:tostr ($result->"output")]
+        :local outputEol [:find $output "\r"]
+        :if ([:typeof $outputEol] = "nil") do={:set outputEol [:find $output "\n"]}
+        :if ([:typeof $outputEol] != "nil") do={:set output [:pick $output 0 $outputEol]}
+        :if ($exitCode != 0) do={:error ("worker exit-code=" . $exitCode . " output=" . $output)}
+        :if ($output = "STATUS=DRY-RUN") do={
+            :log info ("wifi-networks-reconcile DRY-RUN " . $label)
+            :set dryRunCount ($dryRunCount + 1)
+        } else={
+            :if ($output = "STATUS=CHANGED") do={
+                :log warning ("wifi-networks-reconcile CHANGED " . $label)
+                :set changedCount ($changedCount + 1)
+            } else={
+                :if ($output = "STATUS=OK") do={
+                    :log info ("wifi-networks-reconcile OK " . $label)
+                    :set okCount ($okCount + 1)
+                } else={
+                    :error ("Unexpected worker output " . $output)
+                }
+            }
+        }
+    } do={
+        :log error ("wifi-networks-reconcile ERROR " . $label . ": " . $errorMessage)
+        :set errorCount ($errorCount + 1)
+    }
+}
+
+:local summary ("wifi-networks-reconcile SUMMARY total=" . $total . " ok=" . $okCount . " changed=" . $changedCount . " dry-run=" . $dryRunCount . " skipped=" . $skippedCount . " errors=" . $errorCount)
+:log info $summary
+:put $summary

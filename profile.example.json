@@ -1,0 +1,11 @@
+{
+  "bridge": "bridge-wifi",
+  "uplink": "ether1",
+  "dhcp_server": "dhcp-cap-management",
+  "ssh_user": "cap-maintenance",
+  "cap_identities": ["CAP-LAB-01"],
+  "networks": [
+    {"vlan": 120, "configurations": ["office-2g", "office-5g"]},
+    {"vlan": 135, "configurations": ["warehouse-scanners"]}
+  ]
+}

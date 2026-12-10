@@ -1,0 +1,240 @@
+:global wqrMacs
+:global wqrApplyChanges
+
+:if ([/system script job print count-only as-value where script=[:jobname]] > 1) do={
+    :put "STATUS=ERROR reason=already-running"
+    :error "wifi reconciliation worker is already running"
+}
+
+:local desiredMac $wqrMacs
+:local applyChanges $wqrApplyChanges
+:local bridgeName "@@BRIDGE@@"
+:local wifiSpec {
+    "wifi1"={pvid=@@MAIN_VLAN@@;comment="Primary WLAN 2GHz"};
+    "wifi2"={pvid=@@MAIN_VLAN@@;comment="Primary WLAN 5GHz"};
+    "wifi3"={pvid=@@GUEST_VLAN@@;comment="Guest WLAN 5GHz"};
+    "wifi4"={pvid=@@HOTSPOT_VLAN@@;comment="Public hotspot 5GHz"};
+    "wifi5"={pvid=@@GUEST_VLAN@@;comment="Guest WLAN 2GHz"};
+    "wifi6"={pvid=@@HOTSPOT_VLAN@@;comment="Public hotspot 2GHz"};
+    "wifi7"={pvid=@@HOTSPOT_VLAN@@;comment="Public hotspot OWE 5GHz"};
+    "wifi8"={pvid=@@HOTSPOT_VLAN@@;comment="Public hotspot OWE 2GHz"}
+}
+# Validate the complete active radio mapping, then select the matching specification.
+:local twoReady (([:len [:tostr ($desiredMac->"wifi5")]] > 0) && ([:len [:tostr ($desiredMac->"wifi6")]] > 0) && ([:len [:tostr ($desiredMac->"wifi8")]] > 0))
+:local fiveReady (([:len [:tostr ($desiredMac->"wifi3")]] > 0) && ([:len [:tostr ($desiredMac->"wifi4")]] > 0) && ([:len [:tostr ($desiredMac->"wifi7")]] > 0))
+:if (($twoReady != true) || (($fiveReady != true) && (([:len [:tostr ($desiredMac->"wifi3")]] > 0) || ([:len [:tostr ($desiredMac->"wifi4")]] > 0) || ([:len [:tostr ($desiredMac->"wifi7")]] > 0)))) do={
+    :put "STATUS=ERROR reason=incomplete-radio-mapping"
+    :error "incomplete radio mapping"
+}
+:if ($fiveReady != true) do={
+    :local selected [:toarray ""]
+    :foreach key in={"wifi1";"wifi5";"wifi6";"wifi8"} do={:set ($selected->$key) ($wifiSpec->$key)}
+    :set wifiSpec $selected
+}
+:local activeMacs [:toarray ""]
+:foreach key,mac in=$desiredMac do={:if ([:len [:tostr $mac]] > 0) do={:set ($activeMacs->$key) $mac}}
+:set desiredMac $activeMacs
+:local wifiId [:toarray ""]
+:local wantedMac [:toarray ""]
+:local changed false
+
+# Preflight: resolve every expected interface before making changes.
+:if ([:len [/interface bridge find where name=$bridgeName and vlan-filtering=yes]] != 1) do={
+    :put ("STATUS=ERROR reason=bridge-mapping bridge=" . $bridgeName)
+    :error "bridge mapping"
+}
+
+:if ([:len [/interface bridge port find where bridge=$bridgeName and interface="@@UPLINK@@"]] != 1) do={
+    :error "Tagged uplink must be a member of the managed bridge"
+}
+:local hotspotTrunk false
+:foreach entry in=[/interface bridge vlan find where bridge=$bridgeName and dynamic=no] do={
+    :local vids [/interface bridge vlan get $entry vlan-ids]
+    :local ports [/interface bridge vlan get $entry tagged]
+    :foreach vid in=$vids do={
+        :if ([:tostr $vid] = "@@HOTSPOT_VLAN@@") do={
+            :foreach port in=$ports do={
+                :if ([:tostr $port] = "@@UPLINK@@") do={:set hotspotTrunk true}
+            }
+        }
+    }
+}
+:if ($hotspotTrunk != true) do={:error "Expected an explicit tagged hotspot VLAN on the AP uplink"}
+
+:foreach ifName,spec in=$wifiSpec do={
+    :local id
+    :local mac ($desiredMac->$ifName)
+    :if ([:len [:tostr $mac]] > 0) do={
+        :if ([:len $mac] != 17) do={
+            :put ("STATUS=ERROR reason=invalid-mac interface=" . $ifName)
+            :error "invalid MAC address"
+        }
+        :if (($wantedMac->$mac) = true) do={
+            :put ("STATUS=ERROR reason=duplicate-mac interface=" . $ifName)
+            :error "duplicate MAC address"
+        }
+        :set ($wantedMac->$mac) true
+        :set id [/interface wifi find where mac-address=$mac]
+    } else={
+        :set id [/interface wifi find where default-name=$ifName]
+    }
+    :set ($wifiId->$ifName) $id
+}
+
+:foreach ifName,id in=$wifiId do={
+    :if ([:len $id] != 1) do={
+        :put ("STATUS=ERROR reason=interface-mapping interface=" . $ifName)
+        :error "interface mapping"
+    }
+    :if (([/interface wifi get $id bound] != true) || ([/interface wifi get $id running] != true) || ([/interface wifi get $id disabled] = true)) do={
+        :put ("STATUS=ERROR reason=interface-not-ready interface=" . [/interface wifi get $id name])
+        :error "interface not ready"
+    }
+}
+
+:foreach ifName,mac in=$desiredMac do={
+    :local suffix [:pick $ifName 4 [:len $ifName]]
+    :local stagingName ("__reconcile" . $suffix)
+    :if ([:len [/interface wifi find where name=$stagingName]] > 0) do={
+        :put ("STATUS=ERROR reason=staging-name-conflict interface=" . $stagingName)
+        :error "staging name conflict"
+    }
+}
+
+:foreach id in=[/interface wifi find] do={
+    :local master [/interface wifi get $id master-interface]
+    :if (([:len $master] > 0) && (($fiveReady = true) || ($master != "wifi2"))) do={
+        :local mac [:tostr [/interface wifi get $id mac-address]]
+        :if (($wantedMac->$mac) != true) do={
+            :if (([/interface wifi get $id bound] = true) || ([/interface wifi get $id running] = true)) do={
+                :put ("STATUS=ERROR reason=unexpected-active-interface interface=" . [/interface wifi get $id name])
+                :error "unexpected active interface"
+            }
+        }
+    }
+}
+
+:foreach ifName,mac in=$desiredMac do={
+    :local id ($wifiId->$ifName)
+    :if ([/interface wifi get $id name] != $ifName) do={
+        :set changed true
+    }
+}
+
+:foreach ifName,spec in=$wifiSpec do={
+    :local expectedPvid ($spec->"pvid")
+    :local port [/interface bridge port find where interface=$ifName]
+    :if ([:len $port] > 1) do={
+        :put ("STATUS=ERROR reason=duplicate-bridge-ports interface=" . $ifName)
+        :error "duplicate bridge ports"
+    }
+    :if ([:len $port] = 0) do={
+        :set changed true
+    } else={
+        :if (([/interface bridge port get $port bridge] != $bridgeName) || ([/interface bridge port get $port pvid] != $expectedPvid) || ([/interface bridge port get $port ingress-filtering] != true) || ([/interface bridge port get $port frame-types] != "admit-only-untagged-and-priority-tagged") || ([/interface bridge port get $port comment] != ($spec->"comment"))) do={
+            :set changed true
+        }
+    }
+}
+
+# Security state is part of reconciliation and remains read-only during dry-run.
+:if ([/interface bridge filter print count-only as-value where comment~"^hs@@HOTSPOT_VLAN@@ "] != 14) do={:set changed true}
+:local gatewayVlanRule [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ gateway IPv4"]
+:if ([:len $gatewayVlanRule] = 1) do={
+    :if ([:tostr [/interface bridge filter get $gatewayVlanRule mac-protocol]] != "vlan") do={:set changed true}
+}
+:foreach ifName,spec in=$wifiSpec do={
+    :if (($spec->"pvid") = @@HOTSPOT_VLAN@@) do={
+        :local port [/interface bridge port find where interface=$ifName]
+        :if ([:len $port] = 1) do={
+            :if ([/interface bridge port get $port horizon] != @@HOTSPOT_VLAN@@) do={:set changed true}
+        }
+        :if ([:len [/interface list member find where list="hotspot-wifi" and interface=$ifName]] != 1) do={:set changed true}
+    }
+}
+
+:if ($changed != true) do={
+    :put "STATUS=OK"
+    :exit
+}
+
+# Dry-run ends after the complete preflight and drift detection.
+:if ($applyChanges != true) do={
+    :put "STATUS=DRY-RUN"
+    :exit
+}
+
+# Stage renames so two interfaces can swap names. Bridge ports follow interface IDs.
+:local renamed [:toarray ""]
+:foreach ifName,mac in=$desiredMac do={
+    :local id ($wifiId->$ifName)
+    :if ([/interface wifi get $id name] != $ifName) do={
+        :local suffix [:pick $ifName 4 [:len $ifName]]
+        /interface wifi set $id name=("__reconcile" . $suffix)
+        :set ($renamed->$ifName) $id
+    }
+}
+:foreach ifName,id in=$renamed do={
+    /interface wifi set $id name=$ifName
+}
+
+# CAPsMAN can create dynamic ports for new VAPs; replace these with explicit local ports.
+:foreach ifName,spec in=$wifiSpec do={
+    :local port [/interface bridge port find where interface=$ifName]
+    :if ([:len $port] = 1) do={
+        :if ([/interface bridge port get $port dynamic] = true) do={
+            /interface wifi set ($wifiId->$ifName) datapath.bridge=none
+            :delay 1s
+        }
+    }
+}
+
+:foreach ifName,spec in=$wifiSpec do={
+    :local port [/interface bridge port find where interface=$ifName]
+    :if ([:len $port] = 0) do={
+        /interface bridge port add bridge=$bridgeName interface=$ifName pvid=($spec->"pvid") frame-types=admit-only-untagged-and-priority-tagged ingress-filtering=yes comment=($spec->"comment")
+    } else={
+        :if ([/interface bridge port get $port dynamic] = true) do={:error ("Dynamic bridge port persists: " . $ifName)}
+        /interface bridge port set $port bridge=$bridgeName pvid=($spec->"pvid") frame-types=admit-only-untagged-and-priority-tagged ingress-filtering=yes comment=($spec->"comment")
+    }
+}
+
+:if ([:len [/interface list find where name="hotspot-wifi"]]=0) do={/interface list add name=hotspot-wifi comment="Internet-only hotspot WiFi ports"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ client spoof gateway"]]=0) do={/interface bridge filter add chain=forward in-interface-list=hotspot-wifi src-mac-address=@@GATEWAY_MAC@@/FF:FF:FF:FF:FF:FF action=drop comment="hs@@HOTSPOT_VLAN@@ client spoof gateway"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ client egress"]]=0) do={/interface bridge filter add chain=forward in-interface-list=hotspot-wifi action=jump jump-target=hs@@HOTSPOT_VLAN@@-egress comment="hs@@HOTSPOT_VLAN@@ client egress"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ client ingress"]]=0) do={/interface bridge filter add chain=forward out-interface-list=hotspot-wifi action=jump jump-target=hs@@HOTSPOT_VLAN@@-ingress comment="hs@@HOTSPOT_VLAN@@ client ingress"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ AP input"]]=0) do={/interface bridge filter add chain=input in-interface-list=hotspot-wifi action=drop comment="hs@@HOTSPOT_VLAN@@ AP input"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ AP output"]]=0) do={/interface bridge filter add chain=output out-interface-list=hotspot-wifi action=drop comment="hs@@HOTSPOT_VLAN@@ AP output"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ gateway IPv4"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-egress mac-protocol=ip dst-mac-address=@@GATEWAY_MAC@@/FF:FF:FF:FF:FF:FF action=return comment="hs@@HOTSPOT_VLAN@@ gateway IPv4"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ gateway ARP"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-egress mac-protocol=arp arp-dst-address=@@GATEWAY_IP@@/32 action=return comment="hs@@HOTSPOT_VLAN@@ gateway ARP"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ DHCP request"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-egress mac-protocol=ip ip-protocol=udp src-port=68 dst-port=67 action=return comment="hs@@HOTSPOT_VLAN@@ DHCP request"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ deny other egress"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-egress action=drop comment="hs@@HOTSPOT_VLAN@@ deny other egress"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ gateway responses"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-ingress src-mac-address=@@GATEWAY_MAC@@/FF:FF:FF:FF:FF:FF action=return comment="hs@@HOTSPOT_VLAN@@ gateway responses"}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ deny other ingress"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-ingress action=drop comment="hs@@HOTSPOT_VLAN@@ deny other ingress"}
+
+# On the tagged uplink, IPv4 and ARP are inside the VLAN header. Match the inner
+# protocol and place the exceptions ahead of the final egress drop.
+:local a [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ gateway IPv4" and chain=hs@@HOTSPOT_VLAN@@-egress]
+:local d [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ deny other egress" and chain=hs@@HOTSPOT_VLAN@@-egress]
+:if (([:len $a]!=1) || ([:len $d]!=1)) do={:error "unexpected filter layout"}
+/interface bridge filter set $a mac-protocol=vlan vlan-id=@@HOTSPOT_VLAN@@ vlan-encap=ip
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ VLAN ARP broadcast"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-egress action=return out-interface=@@UPLINK@@ mac-protocol=vlan vlan-id=@@HOTSPOT_VLAN@@ vlan-encap=arp dst-mac-address=FF:FF:FF:FF:FF:FF/FF:FF:FF:FF:FF:FF comment="hs@@HOTSPOT_VLAN@@ VLAN ARP broadcast" place-before=$d}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ VLAN IPv4 broadcast"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-egress action=return out-interface=@@UPLINK@@ mac-protocol=vlan vlan-id=@@HOTSPOT_VLAN@@ vlan-encap=ip dst-mac-address=FF:FF:FF:FF:FF:FF/FF:FF:FF:FF:FF:FF comment="hs@@HOTSPOT_VLAN@@ VLAN IPv4 broadcast" place-before=$d}
+:if ([:len [/interface bridge filter find where comment="hs@@HOTSPOT_VLAN@@ VLAN gateway ARP"]]=0) do={/interface bridge filter add chain=hs@@HOTSPOT_VLAN@@-egress action=return out-interface=@@UPLINK@@ mac-protocol=vlan vlan-id=@@HOTSPOT_VLAN@@ vlan-encap=arp dst-mac-address=@@GATEWAY_MAC@@/FF:FF:FF:FF:FF:FF comment="hs@@HOTSPOT_VLAN@@ VLAN gateway ARP" place-before=$d};
+
+:foreach label in={"AP output";"AP input";"client ingress";"client egress";"client spoof gateway"} do={
+    :local e [/interface bridge filter find where comment=("hs@@HOTSPOT_VLAN@@ " . $label)]
+    :local first [:pick [/interface bridge filter find] 0]
+    :if ([:tostr $e] != [:tostr $first]) do={/interface bridge filter move $e destination=$first}
+}
+:foreach ifName,spec in=$wifiSpec do={
+    :if (($spec->"pvid") = @@HOTSPOT_VLAN@@) do={
+        :local port [/interface bridge port find where bridge=$bridgeName and interface=$ifName]
+        :if ([:len [/interface list member find where list="hotspot-wifi" and interface=$ifName]]=0) do={
+            /interface list member add list=hotspot-wifi interface=$ifName
+        }
+        /interface bridge port set $port horizon=@@HOTSPOT_VLAN@@
+    }
+}
+
+:put "STATUS=CHANGED"

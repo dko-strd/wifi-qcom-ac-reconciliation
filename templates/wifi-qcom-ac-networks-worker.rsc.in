@@ -1,0 +1,134 @@
+# The controller calls this source with one VLAN for each managed BSSID.
+:if (([:typeof $bindings] != "array") || ([:len $bindings] = 0) || ([:typeof $applyMode] != "bool")) do={
+    :error "A nonempty BSSID-to-VLAN map and a boolean apply mode are required"
+}
+
+:local bridgeName "@@BRIDGE@@"
+:local uplinkName "@@UPLINK@@"
+:if ([:len [/interface bridge find where name=$bridgeName and vlan-filtering=yes and disabled=no]] != 1) do={
+    :error ("Expected an enabled VLAN-filtering bridge: " . $bridgeName)
+}
+:if ([:len [/interface bridge port find where bridge=$bridgeName and interface=$uplinkName and disabled=no]] != 1) do={
+    :error ("Expected an enabled uplink on the managed bridge: " . $uplinkName)
+}
+
+# Cache the configured VLAN IDs tagged on the uplink, including ranges.
+:local taggedVlans [:toarray ""]
+:foreach row in=[/interface bridge vlan find where bridge=$bridgeName and dynamic=no and disabled=no] do={
+    :local uplinkTagged false
+    :foreach taggedPort in=[/interface bridge vlan get $row tagged] do={
+        :if ([:tostr $taggedPort] = $uplinkName) do={:set uplinkTagged true}
+    }
+    :if ($uplinkTagged != true) do={:continue}
+    :foreach vidEntry in=[/interface bridge vlan get $row vlan-ids] do={
+        :local vidText [:tostr $vidEntry]
+        :local separator [:find $vidText "-"]
+        :if ([:typeof $separator] = "nil") do={
+            :set ($taggedVlans->$vidText) true
+        } else={
+            :local firstVid [:tonum [:pick $vidText 0 $separator]]
+            :local lastVid [:tonum [:pick $vidText ($separator + 1) [:len $vidText]]]
+            :if (([:typeof $firstVid] = "num") && ([:typeof $lastVid] = "num") && ($firstVid <= $lastVid)) do={
+                :for vid from=$firstVid to=$lastVid do={
+                    :local vidKey [:tostr $vid]
+                    :set ($taggedVlans->$vidKey) true
+                }
+            }
+        }
+    }
+}
+
+# Check every interface before changing any port. Keep only the ports with drift.
+:local pending [:toarray ""]
+:local seenInterfaces [:toarray ""]
+:foreach bssid,vid in=$bindings do={
+    :if (([:typeof $vid] != "num") || ($vid < 1) || ($vid > 4094)) do={
+        :error ("Invalid VLAN for BSSID " . $bssid)
+    }
+    :local vidKey [:tostr $vid]
+    :if (($taggedVlans->$vidKey) != true) do={
+        :error ("VLAN " . $vid . " is missing from the tagged uplink " . $uplinkName)
+    }
+    :if (!($bssid ~ "^[0-9A-Fa-f][0-9A-Fa-f](:[0-9A-Fa-f][0-9A-Fa-f]){5}\$")) do={
+        :error ("Invalid BSSID " . $bssid)
+    }
+    :local wifiEntry [/interface wifi find where mac-address=$bssid]
+    :if ([:len $wifiEntry] != 1) do={
+        :error ("Expected exactly one WiFi interface for BSSID " . $bssid)
+    }
+    :local wifiName [/interface wifi get $wifiEntry name]
+    :if (($seenInterfaces->$wifiName) = true) do={:error ("Duplicate mapping for " . $wifiName)}
+    :set ($seenInterfaces->$wifiName) true
+    :if (($wifiName = $uplinkName) || ($wifiName = $bridgeName) || \
+        ([/interface wifi get $wifiEntry bound] != true) || \
+        ([/interface wifi get $wifiEntry running] != true) || \
+        ([/interface wifi get $wifiEntry disabled] = true)) do={
+        :error ("WiFi interface is unavailable or conflicts with the uplink: " . $wifiName)
+    }
+
+    :local bridgePort [/interface bridge port find where interface=$wifiName]
+    :if ([:len $bridgePort] > 1) do={:error ("Duplicate bridge ports for " . $wifiName)}
+    :if ([:len $bridgePort] = 0) do={
+        :set ($pending->$bssid) $wifiName
+    } else={
+        :if (([/interface bridge port get $bridgePort disabled] = true) || \
+            ([/interface bridge port get $bridgePort tag-stacking] = true)) do={
+            :error ("Enabled access port required for " . $wifiName)
+        }
+        :if ([/interface bridge port get $bridgePort dynamic] = true) do={
+            :local portHorizon [:tostr [/interface bridge port get $bridgePort horizon]]
+            :if (($portHorizon != "") && ($portHorizon != "none")) do={
+                :error ("Replace the dynamic port manually to preserve split horizon on " . $wifiName)
+            }
+            :set ($pending->$bssid) $wifiName
+        } else={
+            :if (([/interface bridge port get $bridgePort bridge] != $bridgeName) || \
+                ([/interface bridge port get $bridgePort pvid] != $vid) || \
+                ([/interface bridge port get $bridgePort ingress-filtering] != true) || \
+                ([/interface bridge port get $bridgePort frame-types] != "admit-only-untagged-and-priority-tagged")) do={
+                :set ($pending->$bssid) $wifiName
+            }
+        }
+    }
+}
+
+:if ([:len $pending] = 0) do={:put "STATUS=OK"; :return ""}
+:if ($applyMode != true) do={:put "STATUS=DRY-RUN"; :return ""}
+
+# CAPsMAN datapaths can create dynamic bridge ports. Replace only the managed
+# ones with static access ports so RouterOS can retain a locally configured PVID.
+:foreach bssid,wifiName in=$pending do={
+    :local vid ($bindings->$bssid)
+    :local wifiEntry [/interface wifi find where name=$wifiName and mac-address=$bssid]
+    :if ([:len $wifiEntry] != 1) do={:error ("WiFi mapping changed during apply for " . $wifiName)}
+    :local bridgePort [/interface bridge port find where interface=$wifiName]
+    :if ([:len $bridgePort] > 1) do={:error ("Duplicate bridge ports for " . $wifiName)}
+    :local portComment ""
+    :if ([:len $bridgePort] = 1) do={
+        :if ([/interface bridge port get $bridgePort dynamic] = true) do={
+            :set portComment [/interface bridge port get $bridgePort comment]
+            /interface wifi set $wifiEntry datapath.bridge=none
+            :delay 1s
+            :set bridgePort [/interface bridge port find where interface=$wifiName]
+            :if ([:len $bridgePort] > 0) do={:error ("Dynamic port persists for " . $wifiName)}
+        }
+    }
+    :if ([:len $bridgePort] = 0) do={
+        /interface bridge port add bridge=$bridgeName interface=$wifiName pvid=$vid \
+            frame-types=admit-only-untagged-and-priority-tagged ingress-filtering=yes comment=$portComment
+    } else={
+        /interface bridge port set $bridgePort bridge=$bridgeName pvid=$vid \
+            frame-types=admit-only-untagged-and-priority-tagged ingress-filtering=yes
+    }
+    :set bridgePort [/interface bridge port find where interface=$wifiName]
+    :if ([:len $bridgePort] != 1) do={:error ("Bridge port missing or duplicated for " . $wifiName)}
+    :if (([/interface bridge port get $bridgePort dynamic] = true) || \
+        ([/interface bridge port get $bridgePort bridge] != $bridgeName) || \
+        ([/interface bridge port get $bridgePort pvid] != $vid) || \
+        ([/interface bridge port get $bridgePort ingress-filtering] != true) || \
+        ([/interface bridge port get $bridgePort frame-types] != "admit-only-untagged-and-priority-tagged")) do={
+        :error ("Bridge port readback mismatch for " . $wifiName)
+    }
+}
+
+:put "STATUS=CHANGED"

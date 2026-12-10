@@ -1,0 +1,101 @@
+:local sshUser "@@SSH_USER@@"
+:local targetCaps [:toarray "@@CAP_IDENTITIES@@"]
+# Deploy the worker to connected CAPs listed in the profile.
+# The local /system script entry named @@WORKER_NAME@@ is used as the source.
+
+:local workerName "@@WORKER_NAME@@"
+:local workerComment "Managed by CAPsMAN wifi worker deploy"
+:local total 0
+:local installedCount 0
+:local updatedCount 0
+:local okCount 0
+:local skippedCount 0
+:local errorCount 0
+
+:if ([/system script job print count-only as-value where script=[:jobname]] > 1) do={
+    :error "wifi worker deployment is already running"
+}
+
+:local localWorker [/system script find where name=$workerName]
+:if ([:len $localWorker] != 1) do={
+    :error ("expected one local /system script named " . $workerName . ", found " . [:len $localWorker])
+}
+
+:local workerSource [/system script get $localWorker source]
+:if ([:len $workerSource] = 0) do={
+    :error ("local worker source is empty: " . $workerName)
+}
+:local workerPayload [:convert from=raw to=base64 $workerSource]
+
+:foreach rc in=[/interface wifi capsman remote-cap print as-value detail] do={
+    :local identity [:tostr ($rc->"identity")]
+    :if ([:typeof [:find $targetCaps $identity]] = "nil") do={:continue}
+    :set total ($total + 1)
+    :local base [:tostr ($rc->"base-mac")]
+    :local state [:tostr ($rc->"state")]
+    :local label ("CAP " . $identity . " " . $base)
+
+    :if ($state != "Ok") do={
+        :log warning ("wifi-worker-deploy SKIPPED " . $label . ": remote-cap state=" . $state)
+        :set skippedCount ($skippedCount + 1)
+    } else={
+        :local lease [/ip dhcp-server lease find where server="@@DHCP_SERVER@@" and mac-address=$base and status=bound]
+        :if ([:len $lease] != 1) do={
+            :log warning ("wifi-worker-deploy SKIPPED " . $label . ": expected one DHCP lease, found " . [:len $lease])
+            :set skippedCount ($skippedCount + 1)
+        } else={
+            :local ip [/ip dhcp-server lease get $lease active-address]
+            :if ([:len [:tostr $ip]] = 0) do={
+                :set ip [/ip dhcp-server lease get $lease address]
+            }
+            :set label ("CAP " . $identity . " " . $ip . " " . $base)
+            # A lease supplies the address. Check the identity again on the SSH endpoint before writing.
+            :local expectedIdentity [:convert from=raw to=base64 $identity]
+            :local identityGuard (":if ([/system identity get name] != [:convert from=base64 to=raw \"" . $expectedIdentity . "\"]) do={:error \"Unexpected CAP identity\"}; ")
+
+            :onerror errorMessage in={
+                # On the CAP, parse the new source before writing and verify the stored copy before reporting success.
+                :local remoteCommand (":do { :local n \"@@WORKER_NAME@@\"; :local d [:convert from=base64 to=raw \"" . $workerPayload . "\"]; :if ([:typeof [:parse \$d]]!=\"code\") do={:error \"invalid worker syntax\"}; :local w [/system script find where name=\$n]; :if ([:len \$w]>1) do={:error \"duplicate workers\"}; :if ([:len [/system script job find where script=\$n]]>0) do={:error \"worker running\"}; :local status \"OK\"; :if ([:len \$w]=0) do={ /system script add name=\$n source=\$d policy=read,write,test comment=\"Managed by CAPsMAN wifi worker deploy\"; :set status \"INSTALLED\"; } else={ :if ([/system script get \$w source]!=\$d) do={ /system script set \$w source=\$d; :set status \"UPDATED\"; }; }; :set w [/system script find where name=\$n]; :if ([:len \$w]!=1) do={:error \"worker missing after write\"}; :if ([/system script get \$w source]!=\$d) do={:error \"worker source readback differs\"}; :put (\"STATUS=\" . \$status); }")
+
+                :local result [/system ssh-exec address=$ip user=$sshUser command=(":do { " . $identityGuard . $remoteCommand . " }") as-value]
+                :local exitCode ($result->"exit-code")
+                :local output [:tostr ($result->"output")]
+                :local outputEol [:find $output "\r"]
+                :if ([:typeof $outputEol] = "nil") do={
+                    :set outputEol [:find $output "\n"]
+                }
+                :if ([:typeof $outputEol] != "nil") do={
+                    :set output [:pick $output 0 $outputEol]
+                }
+
+                :if ($exitCode != 0) do={
+                    :error ("deploy exit-code=" . $exitCode . " output=" . $output)
+                }
+
+                :if ($output = "STATUS=INSTALLED") do={
+                    :log warning ("wifi-worker-deploy INSTALLED " . $label)
+                    :set installedCount ($installedCount + 1)
+                } else={
+                    :if ($output = "STATUS=UPDATED") do={
+                        :log warning ("wifi-worker-deploy UPDATED " . $label)
+                        :set updatedCount ($updatedCount + 1)
+                    } else={
+                        :if ($output = "STATUS=OK") do={
+                            :log info ("wifi-worker-deploy OK " . $label)
+                            :set okCount ($okCount + 1)
+                        } else={
+                            :error ("unexpected deploy output=" . $output)
+                        }
+                    }
+                }
+            } do={
+                :log error ("wifi-worker-deploy ERROR " . $label . ": " . $errorMessage)
+                :set errorCount ($errorCount + 1)
+            }
+        }
+    }
+}
+
+:local summary ("wifi-worker-deploy SUMMARY total=" . $total . " installed=" . $installedCount . " updated=" . $updatedCount . " ok=" . $okCount . " skipped=" . $skippedCount . " errors=" . $errorCount)
+:log info $summary
+:put $summary
